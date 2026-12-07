@@ -1,0 +1,248 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+    <meta charset="UTF-8">
+    <meta name="viewport" content="width=device-width, initial-scale=1.0">
+    <title>Player Career Profile — HANDCRIC PRO</title>
+    <link rel="stylesheet" href="style.css">
+    <script src="https://cdn.jsdelivr.net/npm/@supabase/supabase-js@2"></script>
+</head>
+<body>
+    <header class="navbar">
+        <div class="nav-container">
+            <a href="index.html" class="brand">
+                <div class="brand-logo">
+                    <svg width="22" height="22" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round"><path d="M14.5 2H6a2 2 0 0 0-2 2v16a2 2 0 0 0 2 2h12a2 2 0 0 0 2-2V7.5L14.5 2z"/><polyline points="14 2 14 8 20 8"/><path d="m9 15 2 2 4-4"/></svg>
+                </div>
+                <div class="brand-text">
+                    <span class="brand-title">HANDCRIC PRO</span>
+                    <span class="brand-tagline">PLAY. PERFORM. DOMINATE.</span>
+                </div>
+            </a>
+
+            <nav class="nav-links">
+                <a href="index.html" class="nav-link">Tournaments</a>
+                <a href="player.html" class="nav-link active">Player Stats</a>
+            </nav>
+        </div>
+    </header>
+
+    <main class="container">
+        <!-- SEARCH PLAYER BY TELEGRAM NUMERIC ID -->
+        <section class="hero-banner">
+            <span class="hero-badge">CAREER ANALYTICS ENGINE</span>
+            <h1 class="hero-title">Player Career <span>Statistics</span></h1>
+            <p class="hero-subtitle">Search any player using their Telegram numeric ID to view lifetime runs, wickets, strike rate, match logs, and tournament history.</p>
+
+            <form id="player-search-form" class="search-bar-row">
+                <div class="input-group">
+                    <svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><circle cx="11" cy="11" r="8"/><path d="m21 21-4.3-4.3"/></svg>
+                    <input type="number" id="tg-id-input" placeholder="Enter Telegram Numeric ID (e.g. 582910492)" required>
+                </div>
+                <button type="submit" id="search-player-btn" class="btn btn-primary">Search Player</button>
+            </form>
+        </section>
+
+        <!-- RESULTS CONTAINER -->
+        <div id="player-profile-container">
+            <div class="empty-state">
+                Enter a player's Telegram numeric ID above to load their verified career statistics across all tournaments.
+            </div>
+        </div>
+    </main>
+
+    <footer class="footer">
+        HANDCRIC PRO &mdash; PLAY. PERFORM. DOMINATE. &bull; Powered by Supabase &amp; GitHub Pages
+    </footer>
+
+    <script src="config.js"></script>
+    <script>
+        const urlParams = new URLSearchParams(window.location.search);
+        const initialTg = urlParams.get('tg');
+
+        async function searchPlayerByTelegramId(tgNumeric) {
+            const container = document.getElementById('player-profile-container');
+            const btn = document.getElementById('search-player-btn');
+
+            const cleanId = parseInt(tgNumeric, 10);
+            if (isNaN(cleanId) || cleanId <= 0) {
+                showToast('Please enter a valid numeric Telegram ID.', 'error');
+                return;
+            }
+
+            btn.disabled = true;
+            btn.textContent = 'Searching...';
+            container.innerHTML = `
+                <div class="loader-box">
+                    <div class="spinner"></div>
+                    <span>Fetching player career records...</span>
+                </div>
+            `;
+
+            try {
+                const { data, error } = await supabaseClient.rpc('get_player_career_by_tg', {
+                    search_tg_id: cleanId
+                });
+
+                if (error) throw error;
+
+                if (!data || !data.participations || data.participations.length === 0) {
+                    container.innerHTML = `<div class="empty-state">No player found with Telegram ID <strong>${escapeHtml(cleanId)}</strong>. Ensure the admin has registered this Telegram ID in a tournament.</div>`;
+                    return;
+                }
+
+                renderPlayerProfile(data);
+            } catch (err) {
+                container.innerHTML = `<div class="empty-state">Error retrieving player profile: ${escapeHtml(err.message)}</div>`;
+            } finally {
+                btn.disabled = false;
+                btn.textContent = 'Search Player';
+            }
+        }
+
+        function renderPlayerProfile(data) {
+            const participations = data.participations || [];
+            const matches = data.matches || [];
+            const latestProfile = participations[0];
+
+            // Aggregate career totals
+            const totals = matches.reduce((acc, m) => {
+                acc.matches += 1;
+                acc.runs += Number(m.runs || 0);
+                acc.balls += Number(m.balls_played || 0);
+                acc.fours += Number(m.fours || 0);
+                acc.sixes += Number(m.sixes || 0);
+                acc.wickets += Number(m.wickets || 0);
+                if (m.is_potm) acc.potm += 1;
+                return acc;
+            }, { matches: 0, runs: 0, balls: 0, fours: 0, sixes: 0, wickets: 0, potm: 0 });
+
+            const strikeRate = totals.balls > 0 ? ((totals.runs / totals.balls) * 100).toFixed(2) : '0.00';
+
+            const container = document.getElementById('player-profile-container');
+            container.innerHTML = `
+                <!-- PLAYER IDENTITY HEADER -->
+                <div class="card" style="margin-bottom:1.75rem; display:flex; justify-content:space-between; align-items:center; flex-wrap:wrap; gap:1rem;">
+                    <div style="display:flex; align-items:center; gap:1rem;">
+                        <div class="brand-logo" style="width:52px; height:52px; border-radius:14px;">
+                            ${ICONS.user}
+                        </div>
+                        <div>
+                            <h2 style="font-size:1.55rem;">${escapeHtml(latestProfile.player_name)}</h2>
+                            <div style="display:flex; gap:0.6rem; align-items:center; flex-wrap:wrap; margin-top:0.25rem;">
+                                <span class="code-pill">Telegram ID: ${escapeHtml(latestProfile.telegram_id)}</span>
+                                <span class="code-pill">${participations.length} Tournament(s)</span>
+                                ${totals.potm > 0 ? `<span class="badge badge-completed">${totals.potm}x POTM</span>` : ''}
+                            </div>
+                        </div>
+                    </div>
+                </div>
+
+                <!-- CAREER TOTALS GRID -->
+                <div class="stats-grid">
+                    <div class="stat-box cap-orange">
+                        <span class="stat-label">Total Runs</span>
+                        <span class="stat-value">${totals.runs}</span>
+                        <span class="stat-sub">Balls Played: ${totals.balls} (SR: ${strikeRate})</span>
+                    </div>
+                    <div class="stat-box cap-purple">
+                        <span class="stat-label">Total Wickets</span>
+                        <span class="stat-value">${totals.wickets}</span>
+                        <span class="stat-sub">Matches Played: ${totals.matches}</span>
+                    </div>
+                    <div class="stat-box">
+                        <span class="stat-label">Total Fours</span>
+                        <span class="stat-value">${totals.fours}</span>
+                        <span class="stat-sub">${totals.fours * 4} Boundary Runs</span>
+                    </div>
+                    <div class="stat-box">
+                        <span class="stat-label">Total Sixes</span>
+                        <span class="stat-value">${totals.sixes}</span>
+                        <span class="stat-sub">${totals.sixes * 6} Maximum Runs</span>
+                    </div>
+                </div>
+
+                <!-- TOURNAMENT PARTICIPATION HISTORY -->
+                <div class="section-header" style="margin-top:2rem;">
+                    <h3 class="section-title">${ICONS.trophy} Tournament Participation</h3>
+                </div>
+                <div class="table-wrapper" style="margin-bottom:2rem;">
+                    <table>
+                        <thead>
+                            <tr>
+                                <th>Tournament</th>
+                                <th>Code</th>
+                                <th>Squad</th>
+                                <th>Status</th>
+                                <th>Action</th>
+                            </tr>
+                        </thead>
+                        <tbody>
+                            ${participations.map(p => `
+                                <tr>
+                                    <td><strong>${escapeHtml(p.tournament_name)}</strong></td>
+                                    <td><span class="code-pill">${escapeHtml(p.tournament_code)}</span></td>
+                                    <td>${escapeHtml(p.team_name)}</td>
+                                    <td><span class="badge ${p.tournament_status === 'Live' ? 'badge-live' : (p.tournament_status === 'Completed' ? 'badge-completed' : 'badge-upcoming')}">${escapeHtml(p.tournament_status)}</span></td>
+                                    <td><a href="tournament.html?id=${encodeURIComponent(p.tournament_id)}" class="btn btn-secondary btn-sm">View Tournament</a></td>
+                                </tr>
+                            `).join('')}
+                        </tbody>
+                    </table>
+                </div>
+
+                <!-- MATCH-BY-MATCH PERFORMANCE LOG -->
+                <div class="section-header">
+                    <h3 class="section-title">${ICONS.shield} Match-by-Match Performance</h3>
+                </div>
+                ${matches.length === 0 ? `<div class="empty-state">No matches played yet in registered tournaments.</div>` : `
+                <div class="table-wrapper">
+                    <table>
+                        <thead>
+                            <tr>
+                                <th>Tournament</th>
+                                <th>Match</th>
+                                <th>Opponent</th>
+                                <th class="num-col">Runs</th>
+                                <th class="num-col">Balls</th>
+                                <th class="num-col">4s</th>
+                                <th class="num-col">6s</th>
+                                <th class="num-col">Wkts</th>
+                                <th>Result</th>
+                            </tr>
+                        </thead>
+                        <tbody>
+                            ${matches.map(m => `
+                                <tr>
+                                    <td><strong>${escapeHtml(m.tournament_name)}</strong></td>
+                                    <td><span class="code-pill">#${m.match_number}</span> ${m.is_potm ? '<span class="code-pill" style="color:var(--orange-cap);">POTM</span>' : ''}</td>
+                                    <td>vs ${escapeHtml(m.opponent_name)}</td>
+                                    <td class="num-col"><strong style="color:var(--orange-cap);">${m.runs}</strong></td>
+                                    <td class="num-col">${m.balls_played}</td>
+                                    <td class="num-col">${m.fours}</td>
+                                    <td class="num-col">${m.sixes}</td>
+                                    <td class="num-col"><strong style="color:var(--purple-cap);">${m.wickets}</strong></td>
+                                    <td style="font-size:0.82rem; color:var(--text-secondary);">${escapeHtml(m.result_text)}</td>
+                                </tr>
+                            `).join('')}
+                        </tbody>
+                    </table>
+                </div>
+                `}
+            `;
+        }
+
+        document.getElementById('player-search-form').addEventListener('submit', (e) => {
+            e.preventDefault();
+            const val = document.getElementById('tg-id-input').value.trim();
+            window.history.replaceState({}, '', `player.html?tg=${encodeURIComponent(val)}`);
+            searchPlayerByTelegramId(val);
+        });
+
+        if (initialTg) {
+            document.getElementById('tg-id-input').value = initialTg;
+            searchPlayerByTelegramId(initialTg);
+        }
+    </script>
+</body>
+</html>
