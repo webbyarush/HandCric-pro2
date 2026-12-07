@@ -1,0 +1,1075 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+    <meta charset="UTF-8">
+    <meta name="viewport" content="width=device-width, initial-scale=1.0">
+    <title>Tournament Dashboard — HANDCRIC PRO</title>
+    <link rel="stylesheet" href="style.css">
+    <script src="https://cdn.jsdelivr.net/npm/@supabase/supabase-js@2"></script>
+</head>
+<body>
+    <header class="navbar">
+        <div class="nav-container">
+            <a href="index.html" class="brand">
+                <div class="brand-logo">
+                    <svg width="22" height="22" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round"><path d="M14.5 2H6a2 2 0 0 0-2 2v16a2 2 0 0 0 2 2h12a2 2 0 0 0 2-2V7.5L14.5 2z"/><polyline points="14 2 14 8 20 8"/><path d="m9 15 2 2 4-4"/></svg>
+                </div>
+                <div class="brand-text">
+                    <span class="brand-title">HANDCRIC PRO</span>
+                    <span class="brand-tagline">PLAY. PERFORM. DOMINATE.</span>
+                </div>
+            </a>
+
+            <nav class="nav-links">
+                <a href="index.html" class="nav-link">Tournaments</a>
+                <a href="player.html" class="nav-link">Player Stats</a>
+                <span id="admin-status-pill" class="code-pill" style="display:none;">ADMIN MODE</span>
+            </nav>
+        </div>
+    </header>
+
+    <main class="container" id="main-content">
+        <div class="loader-box">
+            <div class="spinner"></div>
+            <span>Loading tournament data...</span>
+        </div>
+    </main>
+
+    <!-- FULL SCORECARD VIEW / EDIT MODAL -->
+    <div id="scorecard-modal" class="modal-backdrop">
+        <div class="modal-box" style="max-width: 900px;">
+            <div class="modal-header">
+                <h3 id="modal-match-title">Match Scorecard</h3>
+                <button type="button" id="close-scorecard-modal" class="btn btn-secondary btn-sm">Close</button>
+            </div>
+            <div id="modal-scorecard-body"></div>
+        </div>
+    </div>
+
+    <footer class="footer">
+        HANDCRIC PRO &mdash; PLAY. PERFORM. DOMINATE. &bull; Powered by Supabase &amp; GitHub Pages
+    </footer>
+
+    <script src="config.js"></script>
+    <script>
+        const urlParams = new URLSearchParams(window.location.search);
+        const tournamentId = urlParams.get('id');
+
+        let isAdmin = false;
+        let tournament = null;
+        let teams = [];
+        let players = [];
+        let matches = [];
+        let allStats = [];
+        let activeTab = 'standings';
+
+        async function initTournamentPage() {
+            if (!tournamentId) {
+                document.getElementById('main-content').innerHTML = `<div class="empty-state">No tournament ID specified. <a href="index.html" style="color:var(--purple-bright); text-decoration:underline;">Return to Tournaments</a></div>`;
+                return;
+            }
+
+            const auth = await checkAdminSession();
+            isAdmin = auth.isAdmin;
+            if (isAdmin) {
+                document.getElementById('admin-status-pill').style.display = 'inline-block';
+            }
+
+            await loadAllTournamentData();
+        }
+
+        async function loadAllTournamentData() {
+            try {
+                // 1. Fetch Tournament
+                const { data: tData, error: tErr } = await supabaseClient
+                    .from('tournaments')
+                    .select('*')
+                    .eq('id', tournamentId)
+                    .single();
+                if (tErr) throw tErr;
+                tournament = tData;
+
+                // 2. Fetch Teams
+                const { data: tmData, error: tmErr } = await supabaseClient
+                    .from('teams')
+                    .select('*')
+                    .eq('tournament_id', tournamentId)
+                    .order('created_at', { ascending: true });
+                if (tmErr) throw tmErr;
+                teams = tmData || [];
+
+                // 3. Fetch Players (Admins query raw players table to manage Telegram IDs; Public queries secure view)
+                const playerSource = isAdmin ? 'players' : 'public_players_view';
+                const { data: plData, error: plErr } = await supabaseClient
+                    .from(playerSource)
+                    .select('*')
+                    .eq('tournament_id', tournamentId)
+                    .order('name', { ascending: true });
+                if (plErr) throw plErr;
+                players = plData || [];
+
+                // 4. Fetch Matches
+                const { data: mData, error: mErr } = await supabaseClient
+                    .from('matches')
+                    .select('*')
+                    .eq('tournament_id', tournamentId)
+                    .order('match_number', { ascending: false });
+                if (mErr) throw mErr;
+                matches = mData || [];
+
+                // 5. Fetch Player Match Stats
+                const statCols = isAdmin
+                    ? 'id, match_id, tournament_id, team_id, player_id, telegram_id, runs, balls_played, fours, sixes, wickets'
+                    : 'id, match_id, tournament_id, team_id, player_id, runs, balls_played, fours, sixes, wickets';
+                const { data: stData, error: stErr } = await supabaseClient
+                    .from('player_match_stats')
+                    .select(statCols)
+                    .eq('tournament_id', tournamentId);
+                if (stErr) throw stErr;
+                allStats = stData || [];
+
+                renderDashboard();
+            } catch (err) {
+                document.getElementById('main-content').innerHTML = `<div class="empty-state">Failed to load tournament: ${escapeHtml(err.message)}</div>`;
+            }
+        }
+
+        // Compute Standings Table from matches
+        function computeStandings() {
+            const map = {};
+            teams.forEach(t => {
+                map[t.id] = {
+                    team_id: t.id,
+                    name: t.name,
+                    played: 0,
+                    won: 0,
+                    lost: 0,
+                    tied: 0,
+                    points: 0,
+                    runsFor: 0,
+                    ballsFaced: 0,
+                    runsAgainst: 0,
+                    ballsBowled: 0
+                };
+            });
+
+            matches.forEach(m => {
+                const t1 = map[m.team1_id];
+                const t2 = map[m.team2_id];
+                if (!t1 || !t2) return;
+
+                t1.played++;
+                t2.played++;
+
+                t1.runsFor += m.team1_runs;
+                t1.ballsFaced += m.team1_balls;
+                t1.runsAgainst += m.team2_runs;
+                t1.ballsBowled += m.team2_balls;
+
+                t2.runsFor += m.team2_runs;
+                t2.ballsFaced += m.team2_balls;
+                t2.runsAgainst += m.team1_runs;
+                t2.ballsBowled += m.team1_balls;
+
+                if (m.is_tie || !m.winner_team_id) {
+                    t1.tied++;
+                    t2.tied++;
+                    t1.points += tournament.points_tie;
+                    t2.points += tournament.points_tie;
+                } else if (m.winner_team_id === m.team1_id) {
+                    t1.won++;
+                    t2.lost++;
+                    t1.points += tournament.points_win;
+                    t2.points += tournament.points_loss;
+                } else if (m.winner_team_id === m.team2_id) {
+                    t2.won++;
+                    t1.lost++;
+                    t2.points += tournament.points_win;
+                    t1.points += tournament.points_loss;
+                }
+            });
+
+            return Object.values(map).map(row => {
+                const rrFor = row.ballsFaced > 0 ? (row.runsFor / (row.ballsFaced / 6)) : 0;
+                const rrAgainst = row.ballsBowled > 0 ? (row.runsAgainst / (row.ballsBowled / 6)) : 0;
+                row.nrr = rrFor - rrAgainst;
+                return row;
+            }).sort((a, b) => {
+                if (b.points !== a.points) return b.points - a.points;
+                if (b.won !== a.won) return b.won - a.won;
+                return b.nrr - a.nrr;
+            });
+        }
+
+        // Compute Aggregated Player Stats & Award Caps
+        function computePlayerLeaderboard() {
+            const pMap = {};
+            const teamLookup = Object.fromEntries(teams.map(t => [t.id, t.name]));
+
+            players.forEach(p => {
+                pMap[p.id] = {
+                    player_id: p.id,
+                    name: p.name,
+                    team_name: teamLookup[p.team_id] || 'Unknown',
+                    tg_display: isAdmin ? p.telegram_id : p.display_telegram_id,
+                    matches: 0,
+                    runs: 0,
+                    balls: 0,
+                    fours: 0,
+                    sixes: 0,
+                    wickets: 0
+                };
+            });
+
+            allStats.forEach(s => {
+                const p = pMap[s.player_id];
+                if (!p) return;
+                p.matches++;
+                p.runs += s.runs;
+                p.balls += s.balls_played;
+                p.fours += s.fours;
+                p.sixes += s.sixes;
+                p.wickets += s.wickets;
+            });
+
+            const list = Object.values(pMap);
+            const orangeCap = [...list].filter(p => p.runs > 0).sort((a, b) => b.runs - a.runs || a.balls - b.balls)[0] || null;
+            const purpleCap = [...list].filter(p => p.wickets > 0).sort((a, b) => b.wickets - a.wickets || a.matches - b.matches)[0] || null;
+            const mostSixes = [...list].filter(p => p.sixes > 0).sort((a, b) => b.sixes - a.sixes || b.runs - a.runs)[0] || null;
+            const mostFours = [...list].filter(p => p.fours > 0).sort((a, b) => b.fours - a.fours || b.runs - a.runs)[0] || null;
+
+            return { list, orangeCap, purpleCap, mostSixes, mostFours };
+        }
+
+        function renderDashboard() {
+            const standings = computeStandings();
+            const { list: leaderboard, orangeCap, purpleCap, mostSixes, mostFours } = computePlayerLeaderboard();
+            const statusClass = tournament.status === 'Live' ? 'badge-live' : (tournament.status === 'Completed' ? 'badge-completed' : 'badge-upcoming');
+
+            const main = document.getElementById('main-content');
+            main.innerHTML = `
+                <!-- TOURNAMENT HEADER -->
+                <section class="hero-banner" style="margin-bottom:1.5rem;">
+                    <div style="display:flex; justify-content:space-between; align-items:flex-start; flex-wrap:wrap; gap:1rem;">
+                        <div>
+                            <div style="display:flex; align-items:center; gap:0.65rem; margin-bottom:0.65rem; flex-wrap:wrap;">
+                                <span class="badge ${statusClass}">${escapeHtml(tournament.status)}</span>
+                                <span class="code-pill">CODE: ${escapeHtml(tournament.code)}</span>
+                                <span class="code-pill">${escapeHtml(tournament.format)}</span>
+                            </div>
+                            <h1 class="hero-title" style="font-size:2rem;">${escapeHtml(tournament.name)}</h1>
+                            <p class="hero-subtitle" style="margin-top:0.35rem;">${escapeHtml(tournament.description || 'Official Hand Cricket Tournament')}</p>
+                        </div>
+
+                        ${isAdmin ? `
+                        <div style="display:flex; gap:0.55rem; flex-wrap:wrap;">
+                            ${tournament.status === 'Upcoming' ? `
+                                <button id="start-tournament-btn" class="btn btn-success">
+                                    ${ICONS.play} Start Tournament
+                                </button>
+                            ` : ''}
+                            ${tournament.status === 'Live' ? `
+                                <button id="complete-tournament-btn" class="btn btn-secondary">
+                                    ${ICONS.check} Mark Completed
+                                </button>
+                            ` : ''}
+                        </div>
+                        ` : ''}
+                    </div>
+                </section>
+
+                <!-- TOURNAMENT CAPS & LEADERS -->
+                <section class="stats-grid">
+                    <div class="stat-box cap-orange">
+                        <span class="stat-label">Orange Cap (Most Runs)</span>
+                        <span class="stat-value">${orangeCap ? `${orangeCap.runs} Runs` : '—'}</span>
+                        <span class="stat-sub">${orangeCap ? `${escapeHtml(orangeCap.name)} (${escapeHtml(orangeCap.team_name)})` : 'No runs recorded yet'}</span>
+                    </div>
+                    <div class="stat-box cap-purple">
+                        <span class="stat-label">Purple Cap (Most Wickets)</span>
+                        <span class="stat-value">${purpleCap ? `${purpleCap.wickets} Wkts` : '—'}</span>
+                        <span class="stat-sub">${purpleCap ? `${escapeHtml(purpleCap.name)} (${escapeHtml(purpleCap.team_name)})` : 'No wickets recorded yet'}</span>
+                    </div>
+                    <div class="stat-box">
+                        <span class="stat-label">Most Sixes</span>
+                        <span class="stat-value">${mostSixes ? `${mostSixes.sixes} Sixes` : '—'}</span>
+                        <span class="stat-sub">${mostSixes ? `${escapeHtml(mostSixes.name)} (${escapeHtml(mostSixes.team_name)})` : 'No sixes recorded yet'}</span>
+                    </div>
+                    <div class="stat-box">
+                        <span class="stat-label">Most Fours</span>
+                        <span class="stat-value">${mostFours ? `${mostFours.fours} Fours` : '—'}</span>
+                        <span class="stat-sub">${mostFours ? `${escapeHtml(mostFours.name)} (${escapeHtml(mostFours.team_name)})` : 'No fours recorded yet'}</span>
+                    </div>
+                </section>
+
+                <!-- NAVIGATION TABS -->
+                <div class="tabs-nav">
+                    <button class="tab-btn ${activeTab === 'standings' ? 'active' : ''}" data-tab="standings">Points Table</button>
+                    <button class="tab-btn ${activeTab === 'matches' ? 'active' : ''}" data-tab="matches">Matches &amp; Scorecards (${matches.length})</button>
+                    <button class="tab-btn ${activeTab === 'players' ? 'active' : ''}" data-tab="players">Player Leaderboard (${players.length})</button>
+                    <button class="tab-btn ${activeTab === 'teams' ? 'active' : ''}" data-tab="teams">Teams &amp; Squads (${teams.length}/${tournament.planned_teams})</button>
+                    ${isAdmin ? `<button class="tab-btn ${activeTab === 'upload' ? 'active' : ''}" data-tab="upload">+ Upload Scorecard</button>` : ''}
+                </div>
+
+                <!-- TAB 1: POINTS TABLE -->
+                <div id="tab-standings" class="tab-panel ${activeTab === 'standings' ? 'active' : ''}">
+                    ${renderStandingsHTML(standings)}
+                </div>
+
+                <!-- TAB 2: MATCHES & SCORECARDS -->
+                <div id="tab-matches" class="tab-panel ${activeTab === 'matches' ? 'active' : ''}">
+                    ${renderMatchesHTML()}
+                </div>
+
+                <!-- TAB 3: PLAYER LEADERBOARD -->
+                <div id="tab-players" class="tab-panel ${activeTab === 'players' ? 'active' : ''}">
+                    ${renderLeaderboardHTML(leaderboard)}
+                </div>
+
+                <!-- TAB 4: TEAMS & SQUADS -->
+                <div id="tab-teams" class="tab-panel ${activeTab === 'teams' ? 'active' : ''}">
+                    ${renderTeamsHTML()}
+                </div>
+
+                <!-- TAB 5: ADMIN UPLOAD SCORECARD -->
+                ${isAdmin ? `
+                <div id="tab-upload" class="tab-panel ${activeTab === 'upload' ? 'active' : ''}">
+                    ${renderUploadScorecardHTML()}
+                </div>
+                ` : ''}
+            `;
+
+            attachDashboardEvents();
+        }
+
+        function renderStandingsHTML(standings) {
+            if (standings.length === 0) {
+                return `<div class="empty-state">No teams registered in this tournament yet.</div>`;
+            }
+            return `
+                <div class="table-wrapper">
+                    <table>
+                        <thead>
+                            <tr>
+                                <th>Pos</th>
+                                <th>Team</th>
+                                <th class="num-col">M</th>
+                                <th class="num-col">W</th>
+                                <th class="num-col">L</th>
+                                <th class="num-col">T</th>
+                                <th class="num-col">NRR</th>
+                                <th class="num-col">Pts</th>
+                            </tr>
+                        </thead>
+                        <tbody>
+                            ${standings.map((s, idx) => `
+                                <tr>
+                                    <td><strong>#${idx + 1}</strong></td>
+                                    <td><strong>${escapeHtml(s.name)}</strong></td>
+                                    <td class="num-col">${s.played}</td>
+                                    <td class="num-col" style="color:var(--status-live); font-weight:600;">${s.won}</td>
+                                    <td class="num-col" style="color:var(--danger);">${s.lost}</td>
+                                    <td class="num-col">${s.tied}</td>
+                                    <td class="num-col">${s.nrr >= 0 ? '+' : ''}${s.nrr.toFixed(3)}</td>
+                                    <td class="num-col"><strong style="color:var(--purple-bright); font-size:1rem;">${s.points}</strong></td>
+                                </tr>
+                            `).join('')}
+                        </tbody>
+                    </table>
+                </div>
+                <p style="color:var(--text-muted); font-size:0.8rem; margin-top:0.65rem;">
+                    Points Rules: Win = ${tournament.points_win} pts, Tie = ${tournament.points_tie} pt, Loss = ${tournament.points_loss} pts.
+                </p>
+            `;
+        }
+
+        function renderMatchesHTML() {
+            if (matches.length === 0) {
+                return `<div class="empty-state">No matches uploaded yet. ${isAdmin ? 'Switch to "+ Upload Scorecard" to record the first match.' : ''}</div>`;
+            }
+            const teamLookup = Object.fromEntries(teams.map(t => [t.id, t.name]));
+            const playerLookup = Object.fromEntries(players.map(p => [p.id, p.name]));
+
+            return `<div class="tournaments-grid">${matches.map(m => {
+                const t1Name = teamLookup[m.team1_id] || 'Team 1';
+                const t2Name = teamLookup[m.team2_id] || 'Team 2';
+                const potmName = m.potm_player_id ? playerLookup[m.potm_player_id] : null;
+                return `
+                    <div class="card card-interactive">
+                        <div style="display:flex; justify-content:space-between; align-items:center; margin-bottom:0.75rem;">
+                            <span class="code-pill">MATCH #${m.match_number}</span>
+                            <span style="font-size:0.78rem; color:var(--text-muted);">${new Date(m.created_at).toLocaleDateString()}</span>
+                        </div>
+                        <div style="display:flex; justify-content:space-between; align-items:center; margin-bottom:0.4rem;">
+                            <strong>${escapeHtml(t1Name)}</strong>
+                            <span style="font-family:'Outfit'; font-weight:700; font-size:1.05rem;">${m.team1_runs}/${m.team1_wickets} <small style="color:var(--text-muted); font-weight:400;">(${formatBallsToOvers(m.team1_balls)})</small></span>
+                        </div>
+                        <div style="display:flex; justify-content:space-between; align-items:center; margin-bottom:0.85rem;">
+                            <strong>${escapeHtml(t2Name)}</strong>
+                            <span style="font-family:'Outfit'; font-weight:700; font-size:1.05rem;">${m.team2_runs}/${m.team2_wickets} <small style="color:var(--text-muted); font-weight:400;">(${formatBallsToOvers(m.team2_balls)})</small></span>
+                        </div>
+                        <div style="background:var(--purple-subtle); border-radius:6px; padding:0.5rem 0.7rem; font-size:0.83rem; color:var(--purple-bright); font-weight:600; margin-bottom:0.75rem;">
+                            ${escapeHtml(m.result_text)}
+                        </div>
+                        ${potmName ? `<div style="font-size:0.8rem; color:var(--text-secondary); margin-bottom:0.85rem;">Player of the Match: <strong style="color:var(--text-primary);">${escapeHtml(potmName)}</strong></div>` : ''}
+                        <div style="display:flex; gap:0.5rem;">
+                            <button class="btn btn-secondary btn-sm view-scorecard-btn" data-match-id="${m.id}" style="flex:1;">Full Scorecard</button>
+                            ${isAdmin ? `<button class="btn btn-danger btn-sm delete-match-btn" data-match-id="${m.id}" title="Delete & Recalculate">${ICONS.trash}</button>` : ''}
+                        </div>
+                    </div>
+                `;
+            }).join('')}</div>`;
+        }
+
+        function renderLeaderboardHTML(leaderboard) {
+            if (leaderboard.length === 0) {
+                return `<div class="empty-state">No players registered in this tournament yet.</div>`;
+            }
+            const sorted = [...leaderboard].sort((a, b) => b.runs - a.runs || b.wickets - a.wickets);
+            return `
+                <div class="table-wrapper">
+                    <table>
+                        <thead>
+                            <tr>
+                                <th>Player</th>
+                                <th>Team</th>
+                                <th>Telegram ID</th>
+                                <th class="num-col">Mat</th>
+                                <th class="num-col">Runs</th>
+                                <th class="num-col">Balls</th>
+                                <th class="num-col">SR</th>
+                                <th class="num-col">4s</th>
+                                <th class="num-col">6s</th>
+                                <th class="num-col">Wkts</th>
+                            </tr>
+                        </thead>
+                        <tbody>
+                            ${sorted.map(p => {
+                                const sr = p.balls > 0 ? ((p.runs / p.balls) * 100).toFixed(1) : '0.0';
+                                const tgLink = (p.tg_display && p.tg_display !== 'Private')
+                                    ? `<a href="player.html?tg=${encodeURIComponent(p.tg_display)}" style="color:var(--purple-bright); text-decoration:underline;">${escapeHtml(p.tg_display)}</a>`
+                                    : `<span style="color:var(--text-muted);">Private</span>`;
+                                return `
+                                    <tr>
+                                        <td><strong>${escapeHtml(p.name)}</strong></td>
+                                        <td>${escapeHtml(p.team_name)}</td>
+                                        <td>${tgLink}</td>
+                                        <td class="num-col">${p.matches}</td>
+                                        <td class="num-col"><strong style="color:var(--orange-cap);">${p.runs}</strong></td>
+                                        <td class="num-col">${p.balls}</td>
+                                        <td class="num-col">${sr}</td>
+                                        <td class="num-col">${p.fours}</td>
+                                        <td class="num-col">${p.sixes}</td>
+                                        <td class="num-col"><strong style="color:var(--purple-cap);">${p.wickets}</strong></td>
+                                    </tr>
+                                `;
+                            }).join('')}
+                        </tbody>
+                    </table>
+                </div>
+            `;
+        }
+
+        function renderTeamsHTML() {
+            return `
+                ${isAdmin ? `
+                <div class="form-grid" style="margin-bottom:1.75rem;">
+                    <!-- ADD TEAM FORM -->
+                    <div class="card">
+                        <h3 style="font-size:1.05rem; margin-bottom:0.85rem;">Add Team</h3>
+                        <form id="add-team-form">
+                            <div class="form-group">
+                                <label for="new-team-name">Team Name</label>
+                                <input type="text" id="new-team-name" placeholder="e.g. Royal Strikers" required>
+                            </div>
+                            <button type="submit" class="btn btn-primary btn-sm">${ICONS.plus} Add Team</button>
+                        </form>
+                    </div>
+
+                    <!-- ADD PLAYER FORM -->
+                    <div class="card">
+                        <h3 style="font-size:1.05rem; margin-bottom:0.85rem;">Register Player to Team</h3>
+                        ${teams.length === 0 ? `<p style="color:var(--text-muted); font-size:0.86rem;">Create at least one team first.</p>` : `
+                        <form id="add-player-form">
+                            <div class="form-group">
+                                <label for="player-team-select">Select Team</label>
+                                <select id="player-team-select" required>
+                                    ${teams.map(t => `<option value="${t.id}">${escapeHtml(t.name)}</option>`).join('')}
+                                </select>
+                            </div>
+                            <div class="form-grid">
+                                <div class="form-group">
+                                    <label for="new-player-name">Player Name</label>
+                                    <input type="text" id="new-player-name" placeholder="e.g. Aarav Sharma" required>
+                                </div>
+                                <div class="form-group">
+                                    <label for="new-player-tg">Telegram Numeric ID</label>
+                                    <input type="number" id="new-player-tg" placeholder="e.g. 582910492" required>
+                                </div>
+                            </div>
+                            <button type="submit" class="btn btn-primary btn-sm">${ICONS.plus} Add Player</button>
+                        </form>
+                        `}
+                    </div>
+                </div>
+                ` : ''}
+
+                ${teams.length === 0 ? `<div class="empty-state">No teams added yet.</div>` : `
+                <div class="tournaments-grid">
+                    ${teams.map(team => {
+                        const squad = players.filter(p => p.team_id === team.id);
+                        return `
+                            <div class="card">
+                                <div style="display:flex; justify-content:space-between; align-items:center; border-bottom:1px solid var(--border-color); padding-bottom:0.65rem; margin-bottom:0.85rem;">
+                                    <h3 style="font-size:1.1rem;">${escapeHtml(team.name)}</h3>
+                                    ${isAdmin ? `
+                                    <div style="display:flex; gap:0.35rem;">
+                                        <button class="btn btn-secondary btn-sm edit-team-btn" data-team-id="${team.id}" data-team-name="${escapeHtml(team.name)}" title="Rename Team">${ICONS.edit}</button>
+                                        ${tournament.status === 'Upcoming' ? `<button class="btn btn-danger btn-sm delete-team-btn" data-team-id="${team.id}" title="Delete Team">${ICONS.trash}</button>` : ''}
+                                    </div>
+                                    ` : `<span class="code-pill">${squad.length} Players</span>`}
+                                </div>
+                                ${squad.length === 0 ? `<p style="color:var(--text-muted); font-size:0.84rem;">No players registered yet.</p>` : `
+                                    <ul style="list-style:none; display:flex; flex-direction:column; gap:0.45rem;">
+                                        ${squad.map(p => `
+                                            <li style="display:flex; justify-content:space-between; align-items:center; font-size:0.88rem; background:var(--bg-input); padding:0.45rem 0.65rem; border-radius:6px;">
+                                                <span>${escapeHtml(p.name)}</span>
+                                                <span style="display:flex; align-items:center; gap:0.5rem;">
+                                                    <span class="code-pill" style="font-size:0.74rem;">${isAdmin ? p.telegram_id : p.display_telegram_id}</span>
+                                                    ${isAdmin ? `<button class="btn btn-danger btn-sm delete-player-btn" data-player-id="${p.id}" style="padding:0.2rem 0.45rem;">${ICONS.trash}</button>` : ''}
+                                                </span>
+                                            </li>
+                                        `).join('')}
+                                    </ul>
+                                `}
+                            </div>
+                        `;
+                    }).join('')}
+                </div>
+                `}
+            `;
+        }
+
+        function renderUploadScorecardHTML() {
+            if (teams.length < 2) {
+                return `<div class="empty-state">You need at least 2 teams with players before uploading a match scorecard.</div>`;
+            }
+            const nextMatchNum = matches.length > 0 ? Math.max(...matches.map(m => m.match_number)) + 1 : 1;
+
+            return `
+                <div class="card">
+                    <h3 style="font-size:1.2rem; margin-bottom:1rem;">Upload Complete Match Scorecard</h3>
+                    <form id="upload-scorecard-form">
+                        <div class="form-grid">
+                            <div class="form-group">
+                                <label for="sc-match-num">Match Number *</label>
+                                <input type="number" id="sc-match-num" value="${nextMatchNum}" min="1" required>
+                            </div>
+                            <div class="form-group">
+                                <label for="sc-team1">Team 1 (Batting First) *</label>
+                                <select id="sc-team1" required>
+                                    <option value="">-- Select Team 1 --</option>
+                                    ${teams.map(t => `<option value="${t.id}">${escapeHtml(t.name)}</option>`).join('')}
+                                </select>
+                            </div>
+                            <div class="form-group">
+                                <label for="sc-team2">Team 2 (Chasing) *</label>
+                                <select id="sc-team2" required>
+                                    <option value="">-- Select Team 2 --</option>
+                                    ${teams.map(t => `<option value="${t.id}">${escapeHtml(t.name)}</option>`).join('')}
+                                </select>
+                            </div>
+                        </div>
+
+                        <div class="form-grid">
+                            <div class="card" style="background:var(--bg-secondary);">
+                                <h4 style="margin-bottom:0.75rem; color:var(--purple-bright);">Team 1 Innings Summary</h4>
+                                <div class="form-grid">
+                                    <div class="form-group">
+                                        <label>Total Runs *</label>
+                                        <input type="number" id="sc-t1-runs" min="0" value="0" required>
+                                    </div>
+                                    <div class="form-group">
+                                        <label>Wickets Lost *</label>
+                                        <input type="number" id="sc-t1-wkts" min="0" max="10" value="0" required>
+                                    </div>
+                                    <div class="form-group">
+                                        <label>Balls Played (or Overs e.g. 5.0) *</label>
+                                        <input type="text" id="sc-t1-balls" placeholder="e.g. 30 or 5.0" required>
+                                    </div>
+                                </div>
+                            </div>
+
+                            <div class="card" style="background:var(--bg-secondary);">
+                                <h4 style="margin-bottom:0.75rem; color:var(--purple-bright);">Team 2 Innings Summary</h4>
+                                <div class="form-grid">
+                                    <div class="form-group">
+                                        <label>Total Runs *</label>
+                                        <input type="number" id="sc-t2-runs" min="0" value="0" required>
+                                    </div>
+                                    <div class="form-group">
+                                        <label>Wickets Lost *</label>
+                                        <input type="number" id="sc-t2-wkts" min="0" max="10" value="0" required>
+                                    </div>
+                                    <div class="form-group">
+                                        <label>Balls Played (or Overs e.g. 4.4) *</label>
+                                        <input type="text" id="sc-t2-balls" placeholder="e.g. 28 or 4.4" required>
+                                    </div>
+                                </div>
+                            </div>
+                        </div>
+
+                        <div class="form-grid" style="margin-top:1rem;">
+                            <div class="form-group">
+                                <label for="sc-potm">Player of the Match</label>
+                                <select id="sc-potm">
+                                    <option value="">-- Select Teams First --</option>
+                                </select>
+                            </div>
+                            <div class="form-group">
+                                <label for="sc-custom-result">Result Note (Optional — auto-calculated if blank)</label>
+                                <input type="text" id="sc-custom-result" placeholder="Leave blank for automatic result calculation">
+                            </div>
+                        </div>
+
+                        <!-- DYNAMIC PLAYER SCORECARD ROWS -->
+                        <div id="player-scorecard-inputs" style="margin-top:1.25rem;"></div>
+
+                        <button type="submit" id="submit-scorecard-btn" class="btn btn-primary" style="margin-top:1.25rem; width:100%;">
+                            Save Match Scorecard &amp; Update Standings
+                        </button>
+                    </form>
+                </div>
+            `;
+        }
+
+        function updateScorecardPlayerRows() {
+            const t1Id = document.getElementById('sc-team1')?.value;
+            const t2Id = document.getElementById('sc-team2')?.value;
+            const container = document.getElementById('player-scorecard-inputs');
+            const potmSelect = document.getElementById('sc-potm');
+            if (!container || !potmSelect) return;
+
+            if (!t1Id || !t2Id || t1Id === t2Id) {
+                container.innerHTML = `<p style="color:var(--text-muted); font-size:0.86rem;">Select two distinct teams above to load their player scorecards.</p>`;
+                potmSelect.innerHTML = `<option value="">-- Select Two Distinct Teams --</option>`;
+                return;
+            }
+
+            const t1 = teams.find(t => t.id === t1Id);
+            const t2 = teams.find(t => t.id === t2Id);
+            const t1Players = players.filter(p => p.team_id === t1Id);
+            const t2Players = players.filter(p => p.team_id === t2Id);
+
+            potmSelect.innerHTML = `<option value="">-- None / Not Applicable --</option>` +
+                [...t1Players, ...t2Players].map(p => `<option value="${p.id}">${escapeHtml(p.name)} (${escapeHtml(p.team_id === t1Id ? t1.name : t2.name)})</option>`).join('');
+
+            const renderTeamTable = (team, squad) => `
+                <h4 style="margin:1.25rem 0 0.65rem; color:var(--text-primary);">${escapeHtml(team.name)} — Player Performances</h4>
+                ${squad.length === 0 ? `<p style="color:var(--danger); font-size:0.85rem;">No players registered in ${escapeHtml(team.name)}.</p>` : `
+                <div class="table-wrapper scorecard-input-table">
+                    <table>
+                        <thead>
+                            <tr>
+                                <th>Played?</th>
+                                <th>Player Name</th>
+                                <th>Runs</th>
+                                <th>Balls</th>
+                                <th>4s</th>
+                                <th>6s</th>
+                                <th>Wickets</th>
+                            </tr>
+                        </thead>
+                        <tbody>
+                            ${squad.map(p => `
+                                <tr data-player-row="${p.id}" data-team-id="${team.id}" data-tg-id="${p.telegram_id}">
+                                    <td><input type="checkbox" class="p-played" checked style="width:18px; height:18px;"></td>
+                                    <td><strong>${escapeHtml(p.name)}</strong><br><small style="color:var(--text-muted);">${p.telegram_id}</small></td>
+                                    <td><input type="number" class="p-runs" min="0" value="0"></td>
+                                    <td><input type="number" class="p-balls" min="0" value="0"></td>
+                                    <td><input type="number" class="p-fours" min="0" value="0"></td>
+                                    <td><input type="number" class="p-sixes" min="0" value="0"></td>
+                                    <td><input type="number" class="p-wickets" min="0" max="10" value="0"></td>
+                                </tr>
+                            `).join('')}
+                        </tbody>
+                    </table>
+                </div>
+                `}
+            `;
+
+            container.innerHTML = renderTeamTable(t1, t1Players) + renderTeamTable(t2, t2Players);
+        }
+
+        function openMatchScorecardModal(matchId) {
+            const match = matches.find(m => m.id === matchId);
+            if (!match) return;
+
+            const teamLookup = Object.fromEntries(teams.map(t => [t.id, t.name]));
+            const playerLookup = Object.fromEntries(players.map(p => [p.id, p.name]));
+            const matchStats = allStats.filter(s => s.match_id === matchId);
+
+            const t1Name = teamLookup[match.team1_id] || 'Team 1';
+            const t2Name = teamLookup[match.team2_id] || 'Team 2';
+
+            const renderTeamStats = (teamId, teamName, runs, wkts, balls) => {
+                const rows = matchStats.filter(s => s.team_id === teamId);
+                return `
+                    <div style="margin-bottom:1.5rem;">
+                        <div style="display:flex; justify-content:space-between; align-items:center; background:var(--bg-card); padding:0.75rem 1rem; border-radius:8px; margin-bottom:0.65rem;">
+                            <strong>${escapeHtml(teamName)}</strong>
+                            <span style="font-family:'Outfit'; font-weight:700; color:var(--purple-bright);">${runs}/${wkts} (${formatBallsToOvers(balls)})</span>
+                        </div>
+                        <div class="table-wrapper">
+                            <table>
+                                <thead>
+                                    <tr>
+                                        <th>Player</th>
+                                        <th class="num-col">Runs</th>
+                                        <th class="num-col">Balls</th>
+                                        <th class="num-col">4s</th>
+                                        <th class="num-col">6s</th>
+                                        <th class="num-col">Wickets</th>
+                                    </tr>
+                                </thead>
+                                <tbody>
+                                    ${rows.length === 0 ? `<tr><td colspan="6" style="color:var(--text-muted);">No individual player stats recorded.</td></tr>` : rows.map(r => `
+                                        <tr>
+                                            <td><strong>${escapeHtml(playerLookup[r.player_id] || 'Player')}</strong> ${match.potm_player_id === r.player_id ? '<span class="code-pill" style="margin-left:0.4rem;">POTM</span>' : ''}</td>
+                                            <td class="num-col"><strong>${r.runs}</strong></td>
+                                            <td class="num-col">${r.balls_played}</td>
+                                            <td class="num-col">${r.fours}</td>
+                                            <td class="num-col">${r.sixes}</td>
+                                            <td class="num-col"><strong>${r.wickets}</strong></td>
+                                        </tr>
+                                    `).join('')}
+                                </tbody>
+                            </table>
+                        </div>
+                    </div>
+                `;
+            };
+
+            document.getElementById('modal-match-title').textContent = `Match #${match.match_number}: ${t1Name} vs ${t2Name}`;
+            document.getElementById('modal-scorecard-body').innerHTML = `
+                <div style="background:var(--purple-subtle); padding:0.75rem 1rem; border-radius:8px; margin-bottom:1.25rem; font-weight:600; color:var(--purple-bright);">
+                    Result: ${escapeHtml(match.result_text)}
+                </div>
+                ${renderTeamStats(match.team1_id, t1Name, match.team1_runs, match.team1_wickets, match.team1_balls)}
+                ${renderTeamStats(match.team2_id, t2Name, match.team2_runs, match.team2_wickets, match.team2_balls)}
+            `;
+            document.getElementById('scorecard-modal').classList.add('open');
+        }
+
+        function attachDashboardEvents() {
+            // Tab switching
+            document.querySelectorAll('.tab-btn').forEach(btn => {
+                btn.addEventListener('click', () => {
+                    activeTab = btn.dataset.tab;
+                    document.querySelectorAll('.tab-btn').forEach(b => b.classList.remove('active'));
+                    document.querySelectorAll('.tab-panel').forEach(p => p.classList.remove('active'));
+                    btn.classList.add('active');
+                    document.getElementById(`tab-${activeTab}`).classList.add('active');
+                });
+            });
+
+            // View Scorecard Modal
+            document.querySelectorAll('.view-scorecard-btn').forEach(btn => {
+                btn.addEventListener('click', () => openMatchScorecardModal(btn.dataset.matchId));
+            });
+
+            document.getElementById('close-scorecard-modal').onclick = () => {
+                document.getElementById('scorecard-modal').classList.remove('open');
+            };
+
+            if (!isAdmin) return;
+
+            // Start Tournament
+            const startBtn = document.getElementById('start-tournament-btn');
+            if (startBtn) {
+                startBtn.addEventListener('click', async () => {
+                    if (teams.length < 2) {
+                        return showToast('Cannot start tournament: Add at least 2 teams first.', 'error');
+                    }
+                    const { error } = await supabaseClient
+                        .from('tournaments')
+                        .update({ status: 'Live' })
+                        .eq('id', tournamentId);
+                    if (error) return showToast(error.message, 'error');
+                    showToast('Tournament is now LIVE!', 'success');
+                    await loadAllTournamentData();
+                });
+            }
+
+            // Complete Tournament
+            const compBtn = document.getElementById('complete-tournament-btn');
+            if (compBtn) {
+                compBtn.addEventListener('click', async () => {
+                    const { error } = await supabaseClient
+                        .from('tournaments')
+                        .update({ status: 'Completed' })
+                        .eq('id', tournamentId);
+                    if (error) return showToast(error.message, 'error');
+                    showToast('Tournament marked as Completed.', 'success');
+                    await loadAllTournamentData();
+                });
+            }
+
+            // Add Team
+            const addTeamForm = document.getElementById('add-team-form');
+            if (addTeamForm) {
+                addTeamForm.addEventListener('submit', async (e) => {
+                    e.preventDefault();
+                    const name = document.getElementById('new-team-name').value.trim();
+                    if (!name) return;
+                    const { error } = await supabaseClient
+                        .from('teams')
+                        .insert([{ tournament_id: tournamentId, name }]);
+                    if (error) return showToast(error.message, 'error');
+                    showToast(`Team "${name}" added!`, 'success');
+                    await loadAllTournamentData();
+                });
+            }
+
+            // Edit Team Name
+            document.querySelectorAll('.edit-team-btn').forEach(btn => {
+                btn.addEventListener('click', async () => {
+                    const newName = prompt('Enter new team name:', btn.dataset.teamName);
+                    if (!newName || newName.trim() === btn.dataset.teamName) return;
+                    const { error } = await supabaseClient
+                        .from('teams')
+                        .update({ name: newName.trim() })
+                        .eq('id', btn.dataset.teamId);
+                    if (error) return showToast(error.message, 'error');
+                    showToast('Team renamed.', 'success');
+                    await loadAllTournamentData();
+                });
+            });
+
+            // Delete Team (Before tournament starts)
+            document.querySelectorAll('.delete-team-btn').forEach(btn => {
+                btn.addEventListener('click', async () => {
+                    if (!confirm('Delete this team and its registered players?')) return;
+                    const { error } = await supabaseClient
+                        .from('teams')
+                        .delete()
+                        .eq('id', btn.dataset.teamId);
+                    if (error) return showToast(error.message, 'error');
+                    showToast('Team deleted.', 'info');
+                    await loadAllTournamentData();
+                });
+            });
+
+            // Add Player
+            const addPlayerForm = document.getElementById('add-player-form');
+            if (addPlayerForm) {
+                addPlayerForm.addEventListener('submit', async (e) => {
+                    e.preventDefault();
+                    const teamId = document.getElementById('player-team-select').value;
+                    const name = document.getElementById('new-player-name').value.trim();
+                    const tgRaw = document.getElementById('new-player-tg').value.trim();
+                    const tgId = parseInt(tgRaw, 10);
+
+                    if (!name || isNaN(tgId) || tgId <= 0) {
+                        return showToast('Please enter a valid player name and numeric Telegram ID.', 'error');
+                    }
+
+                    // Prevent duplicate Telegram ID in same tournament
+                    if (players.some(p => Number(p.telegram_id) === tgId)) {
+                        return showToast(`Telegram ID ${tgId} is already registered in this tournament.`, 'error');
+                    }
+
+                    const { error } = await supabaseClient
+                        .from('players')
+                        .insert([{ tournament_id: tournamentId, team_id: teamId, name, telegram_id: tgId }]);
+
+                    if (error) {
+                        if (error.code === '23505') {
+                            return showToast('Duplicate Telegram ID in this tournament.', 'error');
+                        }
+                        return showToast(error.message, 'error');
+                    }
+                    showToast(`Player "${name}" registered!`, 'success');
+                    await loadAllTournamentData();
+                });
+            }
+
+            // Delete Player
+            document.querySelectorAll('.delete-player-btn').forEach(btn => {
+                btn.addEventListener('click', async () => {
+                    if (!confirm('Remove this player from the squad?')) return;
+                    const { error } = await supabaseClient
+                        .from('players')
+                        .delete()
+                        .eq('id', btn.dataset.playerId);
+                    if (error) return showToast(error.message, 'error');
+                    showToast('Player removed.', 'info');
+                    await loadAllTournamentData();
+                });
+            });
+
+            // Scorecard Team Selection Listeners
+            const scTeam1 = document.getElementById('sc-team1');
+            const scTeam2 = document.getElementById('sc-team2');
+            if (scTeam1 && scTeam2) {
+                scTeam1.addEventListener('change', updateScorecardPlayerRows);
+                scTeam2.addEventListener('change', updateScorecardPlayerRows);
+            }
+
+            // Submit Full Scorecard
+            const uploadForm = document.getElementById('upload-scorecard-form');
+            if (uploadForm) {
+                uploadForm.addEventListener('submit', async (e) => {
+                    e.preventDefault();
+                    const btn = document.getElementById('submit-scorecard-btn');
+                    btn.disabled = true;
+                    btn.textContent = 'Saving Scorecard...';
+
+                    try {
+                        const matchNum = parseInt(document.getElementById('sc-match-num').value, 10);
+                        const t1Id = document.getElementById('sc-team1').value;
+                        const t2Id = document.getElementById('sc-team2').value;
+                        if (!t1Id || !t2Id || t1Id === t2Id) throw new Error('Select two distinct teams.');
+
+                        const t1Runs = parseInt(document.getElementById('sc-t1-runs').value, 10);
+                        const t1Wkts = parseInt(document.getElementById('sc-t1-wkts').value, 10);
+                        const t1Balls = parseOversToBalls(document.getElementById('sc-t1-balls').value);
+
+                        const t2Runs = parseInt(document.getElementById('sc-t2-runs').value, 10);
+                        const t2Wkts = parseInt(document.getElementById('sc-t2-wkts').value, 10);
+                        const t2Balls = parseOversToBalls(document.getElementById('sc-t2-balls').value);
+
+                        const t1Obj = teams.find(t => t.id === t1Id);
+                        const t2Obj = teams.find(t => t.id === t2Id);
+
+                        // Determine winner & result text
+                        let winnerId = null;
+                        let isTie = false;
+                        let autoResult = '';
+
+                        if (t1Runs > t2Runs) {
+                            winnerId = t1Id;
+                            autoResult = `${t1Obj.name} won by ${t1Runs - t2Runs} runs`;
+                        } else if (t2Runs > t1Runs) {
+                            winnerId = t2Id;
+                            const wktsRemaining = Math.max(1, 10 - t2Wkts);
+                            autoResult = `${t2Obj.name} won by ${wktsRemaining} wickets`;
+                        } else {
+                            isTie = true;
+                            autoResult = 'Match Tied';
+                        }
+
+                        const customResult = document.getElementById('sc-custom-result').value.trim();
+                        const resultText = customResult || autoResult;
+                        const potmId = document.getElementById('sc-potm').value || null;
+                        const submissionHash = generateMatchHash(tournamentId, matchNum, t1Id, t2Id, t1Runs, t2Runs);
+
+                        // Collect player rows
+                        const playerStatRows = [];
+                        document.querySelectorAll('[data-player-row]').forEach(row => {
+                            const played = row.querySelector('.p-played').checked;
+                            if (!played) return;
+                            const runs = parseInt(row.querySelector('.p-runs').value, 10) || 0;
+                            const balls = parseInt(row.querySelector('.p-balls').value, 10) || 0;
+                            const fours = parseInt(row.querySelector('.p-fours').value, 10) || 0;
+                            const sixes = parseInt(row.querySelector('.p-sixes').value, 10) || 0;
+                            const wickets = parseInt(row.querySelector('.p-wickets').value, 10) || 0;
+
+                            if (fours * 4 + sixes * 6 > runs) {
+                                throw new Error(`Boundary runs (${fours * 4 + sixes * 6}) cannot exceed total runs (${runs}) for a player.`);
+                            }
+
+                            playerStatRows.push({
+                                tournament_id: tournamentId,
+                                team_id: row.dataset.teamId,
+                                player_id: row.dataset.playerRow,
+                                telegram_id: parseInt(row.dataset.tgId, 10),
+                                runs,
+                                balls_played: balls,
+                                fours,
+                                sixes,
+                                wickets
+                            });
+                        });
+
+                        if (playerStatRows.length === 0) {
+                            throw new Error('Select at least one participating player in the scorecard.');
+                        }
+
+                        // Insert Match
+                        const { data: matchInserted, error: mInsertErr } = await supabaseClient
+                            .from('matches')
+                            .insert([{
+                                tournament_id: tournamentId,
+                                match_number: matchNum,
+                                team1_id: t1Id,
+                                team2_id: t2Id,
+                                team1_runs: t1Runs,
+                                team1_wickets: t1Wkts,
+                                team1_balls: t1Balls,
+                                team2_runs: t2Runs,
+                                team2_wickets: t2Wkts,
+                                team2_balls: t2Balls,
+                                winner_team_id: winnerId,
+                                is_tie: isTie,
+                                result_text: resultText,
+                                potm_player_id: potmId,
+                                submission_hash: submissionHash
+                            }])
+                            .select()
+                            .single();
+
+                        if (mInsertErr) {
+                            if (mInsertErr.code === '23505') {
+                                throw new Error('Duplicate match scorecard detected! This match was already submitted.');
+                            }
+                            throw mInsertErr;
+                        }
+
+                        // Attach match_id to player rows & insert
+                        const finalStats = playerStatRows.map(s => ({ ...s, match_id: matchInserted.id }));
+                        const { error: stInsertErr } = await supabaseClient
+                            .from('player_match_stats')
+                            .insert(finalStats);
+
+                        if (stInsertErr) {
+                            // Rollback match if stats insert fails
+                            await supabaseClient.from('matches').delete().eq('id', matchInserted.id);
+                            throw stInsertErr;
+                        }
+
+                        // Automatically switch tournament to Live if it was Upcoming
+                        if (tournament.status === 'Upcoming') {
+                            await supabaseClient.from('tournaments').update({ status: 'Live' }).eq('id', tournamentId);
+                        }
+
+                        showToast('Scorecard saved & tournament stats recalculated!', 'success');
+                        activeTab = 'matches';
+                        await loadAllTournamentData();
+                    } catch (err) {
+                        showToast(err.message, 'error');
+                        btn.disabled = false;
+                        btn.textContent = 'Save Match Scorecard & Update Standings';
+                    }
+                });
+            }
+
+            // Delete Match Scorecard (Recalculates points table & caps automatically)
+            document.querySelectorAll('.delete-match-btn').forEach(btn => {
+                btn.addEventListener('click', async () => {
+                    if (!confirm('Delete this match scorecard? Points table and player stats will automatically recalculate.')) return;
+                    const { error } = await supabaseClient
+                        .from('matches')
+                        .delete()
+                        .eq('id', btn.dataset.matchId);
+                    if (error) return showToast(error.message, 'error');
+                    showToast('Match deleted and stats recalculated.', 'info');
+                    await loadAllTournamentData();
+                });
+            });
+        }
+
+        initTournamentPage();
+    </script>
+</body>
+</html>
